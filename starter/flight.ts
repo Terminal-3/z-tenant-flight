@@ -94,12 +94,36 @@ async function updateMapPermissions() {
     throw new Error(`Expected FLIGHT_CONTRACT_ID=1277; found ${id || "missing"}. No map changes performed.`);
   }
 
+  // Preflight the optional Private Doc Scanner migration before changing any ACLs.
+  // The scanner stores its contract id in the tenant's config map.
+  let scannerId: number | null = null;
+  if ((await tenant.maps.getStatus("config")) !== "absent") {
+    const storedScannerId = await tenant.maps.entryGet("config", "contract_id");
+    if (storedScannerId !== null && storedScannerId !== undefined) {
+      const parsedScannerId = Number(storedScannerId);
+      if (!Number.isSafeInteger(parsedScannerId) || parsedScannerId <= 0) {
+        throw new Error("The scanner config contains an invalid contract_id; no map permissions were changed.");
+      }
+      if ((await tenant.maps.getStatus("intake")) === "absent") {
+        throw new Error("Scanner config exists but its intake map is missing; no map permissions were changed.");
+      }
+      scannerId = parsedScannerId;
+    }
+  }
+
   const acl = { readers: { only: [id] }, writers: { only: [id] } };
   await tenant.maps.update("secrets", acl);
   console.log(`Updated secrets map access for contract ${id}.`);
 
   await tenant.maps.update("travellers", acl);
   console.log(`Updated travellers map access for contract ${id}.`);
+
+  if (scannerId !== null) {
+    await tenant.maps.update("intake", { readers: { only: [scannerId, id] } });
+    console.log(`Preserved scanner contract ${scannerId} and granted flight contract ${id} read access to intake.`);
+  } else {
+    console.log("No scanner contract id found; intake map was left unchanged.");
+  }
 
   console.log("Map permissions updated. Duffel key was not rewritten.");
 }
@@ -263,6 +287,52 @@ async function verifyGrants() {
   console.log("VERIFICATION PASSED: search-offers only; Duffel-only egress.");
 }
 
+/**
+ * A direct customer call needs its own contract-scoped egress permission.
+ * A self-grant (grantee === tenantDid) authorizes the customer's own call;
+ * it does not delegate booking to the agent.
+ */
+async function ensureCustomerBookingGrant(t3n: T3nClient, tenantDid: string, contract: string) {
+  const current = await t3n.getMemberDelegation();
+  const existing = current.grants.filter(
+    (grant) => grant.grantee === tenantDid && grant.contract_id === contract,
+  );
+
+  const isExactGrant = (grant: (typeof existing)[number]) =>
+    grant.function === "book-offer" &&
+    (grant.allowed_hosts ?? []).length === 1 &&
+    grant.allowed_hosts?.[0] === DUFFEL_HOST &&
+    (grant.scopes ?? []).length === 0;
+
+  if (existing.length === 1 && isExactGrant(existing[0])) {
+    return;
+  }
+
+  // Do not silently replace another self-grant on this contract or widen its
+  // egress. A maintainer must reconcile an unexpected existing policy first.
+  if (existing.length > 0) {
+    throw new Error(
+      "An existing customer self-grant for this flight contract is not the exact book-offer/Duffel-only grant; refusing to overwrite it.",
+    );
+  }
+
+  await t3n.updateMemberDelegation({
+    grantee: tenantDid,
+    contract_id: contract,
+    functions: ["book-offer"],
+    scopes: [],
+    allowed_hosts: [DUFFEL_HOST],
+  });
+
+  const verified = await t3n.getMemberDelegation();
+  const matching = verified.grants.filter(
+    (grant) => grant.grantee === tenantDid && grant.contract_id === contract,
+  );
+  if (matching.length !== 1 || !isExactGrant(matching[0])) {
+    throw new Error("Customer booking self-grant verification failed; booking was not attempted.");
+  }
+}
+
 async function fundAgent(credits: number) {
   const { t3n } = await signIn();
   const agentDid = need("AGENT_DID");
@@ -329,7 +399,8 @@ switch (cmd) {
     const input = { offer_id, passenger_id, total_amount, total_currency, ...(scanner_request_id && { scanner_request_id }) };
 
     // Booking is customer-only; do not route it through the agent.
-    const { t3n, contract } = await signIn();
+    const { t3n, tenantDid, contract } = await signIn();
+    await ensureCustomerBookingGrant(t3n, tenantDid, contract);
     const out = await t3n.executeAndDecode({
       contract_id: contract,
       contract_version: VERSION,
