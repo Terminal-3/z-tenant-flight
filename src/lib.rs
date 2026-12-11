@@ -22,7 +22,7 @@ extern crate alloc;
 
 /// Scanned passports: sex may read Male / Female, and fields the traveller
 /// corrected in the scanner are accepted. MINOR.
-pub const CONTRACT_VERSION: &str = "0.7.0";
+pub const CONTRACT_VERSION: &str = "0.7.2";
 
 wit_bindgen::generate!({
     world: "tenant-flight",

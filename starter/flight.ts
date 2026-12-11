@@ -30,7 +30,7 @@ import {
 } from "@terminal3/t3n-sdk";
 
 const TAIL = "flight";
-const VERSION = "0.7.0";
+const VERSION = "0.7.2";
 const WASM = new URL("../target/wasm32-wasip2/release/z_tenant_flight.wasm", import.meta.url);
 const DUFFEL_HOST = "api.duffel.com";
 const DEFAULT_AGENT_CREDITS = 300;
@@ -79,6 +79,85 @@ function recordContractId(id: number) {
     .flatMap((l) => (/^FLIGHT_CONTRACT_ID=/.test(l) ? (written ? [] : ((written = true), [line])) : [l]));
   if (!written) lines.splice(lines.length - (lines.at(-1) === "" ? 1 : 0), 0, line);
   writeFileSync(".env", lines.join("\n"));
+}
+
+async function updateMapPermissions() {
+  const { tenant, contract } = await signIn();
+  const deployed = await deployedVersion(contract);
+
+  if (deployed !== VERSION) {
+    throw new Error(`Expected deployed version ${VERSION}; found ${deployed ?? "not registered"}.`);
+  }
+
+  const id = Number(process.env.FLIGHT_CONTRACT_ID);
+  if (id !== 1277) {
+    throw new Error(`Expected FLIGHT_CONTRACT_ID=1277; found ${id || "missing"}. No map changes performed.`);
+  }
+
+  // Preflight the optional Private Doc Scanner migration before changing any ACLs.
+  // The scanner stores its contract id in the tenant's config map.
+  let scannerId: number | null = null;
+  if ((await tenant.maps.getStatus("config")) !== "absent") {
+    const storedScannerId = await tenant.maps.entryGet("config", "contract_id");
+    if (storedScannerId !== null && storedScannerId !== undefined) {
+      const parsedScannerId = Number(storedScannerId);
+      if (!Number.isSafeInteger(parsedScannerId) || parsedScannerId <= 0) {
+        throw new Error("The scanner config contains an invalid contract_id; no map permissions were changed.");
+      }
+      if ((await tenant.maps.getStatus("intake")) === "absent") {
+        throw new Error("Scanner config exists but its intake map is missing; no map permissions were changed.");
+      }
+      scannerId = parsedScannerId;
+    }
+  }
+
+  const acl = { readers: { only: [id] }, writers: { only: [id] } };
+  await tenant.maps.update("secrets", acl);
+  console.log(`Updated secrets map access for contract ${id}.`);
+
+  await tenant.maps.update("travellers", acl);
+  console.log(`Updated travellers map access for contract ${id}.`);
+
+  if (scannerId !== null) {
+    await tenant.maps.update("intake", { readers: { only: [scannerId, id] } });
+    console.log(`Preserved scanner contract ${scannerId} and granted flight contract ${id} read access to intake.`);
+  } else {
+    console.log("No scanner contract id found; intake map was left unchanged.");
+  }
+
+  console.log("Map permissions updated. Duffel key was not rewritten.");
+}
+
+async function registerVersion() {
+  const { tenant, contract } = await signIn();
+  const deployed = await deployedVersion(contract);
+
+  if (deployed !== "0.7.1") {
+    throw new Error(
+      `Expected deployed version 0.7.1 before registering ${VERSION}, found: ${deployed ?? "not registered"}. No registration performed.`,
+    );
+  }
+
+  const recorded = Number(process.env.FLIGHT_CONTRACT_ID);
+  if (!recorded) {
+    throw new Error("FLIGHT_CONTRACT_ID is missing from starter/.env; refusing to register.");
+  }
+
+  if (!existsSync(WASM)) {
+    throw new Error("Release WASM not found. Build the contract first.");
+  }
+
+  const result = await tenant.contracts.register({
+    tail: TAIL,
+    version: VERSION,
+    wasm: readFileSync(WASM),
+  });
+
+  recordContractId(result.contract_id);
+  console.log(`Registered ${contract} version ${VERSION}.`);
+  console.log(`New contract ID: ${result.contract_id}`);
+  console.log("The new contract ID has been recorded in starter/.env.");
+  console.log("Map permissions have not yet been updated.");
 }
 
 async function createMap(tenant: TenantClient, tail: string, contractIds: number[]) {
@@ -152,13 +231,106 @@ async function saveTraveller(file: string) {
 async function grant() {
   const { t3n, contract } = await signIn();
   const agentDid = need("AGENT_DID");
+  // Remove this agent's previous grants for this flight contract first.
+  // Grants for other contracts are preserved.
+  await t3n.removeMemberDelegationGrants([
+    { grantee: agentDid, contract_id: contract },
+  ]);
+
+  // Restore search only. Booking requires the customer's authenticated session.
   await t3n.updateMemberDelegation(
     fanOutGrant<BoundGrant>(
       { grantee: agentDid, contract_id: contract, scopes: [], allowed_hosts: [DUFFEL_HOST] },
-      ["search-offers", "book-offer"],
+      ["search-offers"],
     ),
   );
-  console.log(`granted ${agentDid} → ${contract}: search-offers, book-offer (egress ${DUFFEL_HOST})`);
+  console.log(`granted ${agentDid} → ${contract}: search-offers only (egress ${DUFFEL_HOST}); previous flight-contract grants removed`);
+}
+
+async function verifyGrants() {
+  const { t3n, contract } = await signIn();
+  const agentDid = need("AGENT_DID");
+
+  // Read the authenticated member's delegation policy; do not modify it.
+  const policy = await t3n.getMemberDelegation();
+
+  const grants = policy.grants.filter(
+    (grant) => grant.grantee === agentDid && grant.contract_id === contract,
+  );
+
+  console.log(`Agent: ${agentDid}`);
+  console.log(`Flight contract: ${contract}`);
+  console.log("Matching delegation grants:");
+
+  if (grants.length === 0) {
+    console.log("  NONE");
+  } else {
+    for (const grant of grants) {
+      console.log(`  function: ${grant.function}`);
+      console.log(`  allowed_hosts: ${(grant.allowed_hosts ?? []).join(", ") || "(none)"}`);
+      console.log(`  scopes: ${JSON.stringify(grant.scopes)}`);
+    }
+  }
+
+  const valid =
+    grants.length === 1 &&
+    grants[0].function === "search-offers" &&
+    (grants[0].allowed_hosts ?? []).length === 1 &&
+    grants[0].allowed_hosts?.[0] === DUFFEL_HOST;
+
+  if (!valid) {
+    throw new Error(
+      "VERIFICATION FAILED: expected exactly one search-offers grant with Duffel-only egress.",
+    );
+  }
+
+  console.log("VERIFICATION PASSED: search-offers only; Duffel-only egress.");
+}
+
+/**
+ * A direct customer call needs its own contract-scoped egress permission.
+ * A self-grant (grantee === tenantDid) authorizes the customer's own call;
+ * it does not delegate booking to the agent.
+ */
+async function ensureCustomerBookingGrant(t3n: T3nClient, tenantDid: string, contract: string) {
+  const current = await t3n.getMemberDelegation();
+  const existing = current.grants.filter(
+    (grant) => grant.grantee === tenantDid && grant.contract_id === contract,
+  );
+
+  const isExactGrant = (grant: (typeof existing)[number]) =>
+    grant.function === "book-offer" &&
+    (grant.allowed_hosts ?? []).length === 1 &&
+    grant.allowed_hosts?.[0] === DUFFEL_HOST &&
+    (grant.scopes ?? []).length === 0;
+
+  if (existing.length === 1 && isExactGrant(existing[0])) {
+    return;
+  }
+
+  // Do not silently replace another self-grant on this contract or widen its
+  // egress. A maintainer must reconcile an unexpected existing policy first.
+  if (existing.length > 0) {
+    throw new Error(
+      "An existing customer self-grant for this flight contract is not the exact book-offer/Duffel-only grant; refusing to overwrite it.",
+    );
+  }
+
+  await t3n.updateMemberDelegation({
+    grantee: tenantDid,
+    contract_id: contract,
+    functions: ["book-offer"],
+    scopes: [],
+    allowed_hosts: [DUFFEL_HOST],
+  });
+
+  const verified = await t3n.getMemberDelegation();
+  const matching = verified.grants.filter(
+    (grant) => grant.grantee === tenantDid && grant.contract_id === contract,
+  );
+  if (matching.length !== 1 || !isExactGrant(matching[0])) {
+    throw new Error("Customer booking self-grant verification failed; booking was not attempted.");
+  }
 }
 
 async function fundAgent(credits: number) {
@@ -190,6 +362,12 @@ async function asAgent(functionName: string, input: unknown) {
 
 const [cmd, ...args] = process.argv.slice(2);
 switch (cmd) {
+  case "update-map-permissions":
+    await updateMapPermissions();
+    break;
+  case "register-version":
+    await registerVersion();
+    break;
   case "setup":
     await setup(args.includes("--with-scanner"));
     break;
@@ -198,6 +376,9 @@ switch (cmd) {
     break;
   case "grant":
     await grant();
+    break;
+  case "verify-grants":
+    await verifyGrants();
     break;
   case "fund-agent": {
     const credits = args[0] === undefined ? DEFAULT_AGENT_CREDITS : Number(args[0]);
@@ -216,7 +397,17 @@ switch (cmd) {
     const [offer_id, passenger_id, total_amount, total_currency, scanner_request_id] = args;
     if (!total_currency) throw new Error("usage: book <offer_id> <passenger_id> <amount> <currency> [scanner_request_id]");
     const input = { offer_id, passenger_id, total_amount, total_currency, ...(scanner_request_id && { scanner_request_id }) };
-    console.log(JSON.stringify(await asAgent("book-offer", input), null, 2));
+
+    // Booking is customer-only; do not route it through the agent.
+    const { t3n, tenantDid, contract } = await signIn();
+    await ensureCustomerBookingGrant(t3n, tenantDid, contract);
+    const out = await t3n.executeAndDecode({
+      contract_id: contract,
+      contract_version: VERSION,
+      function_name: "book-offer",
+      input,
+    });
+    console.log(JSON.stringify(out, null, 2));
     break;
   }
   default:
