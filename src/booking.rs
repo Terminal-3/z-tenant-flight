@@ -50,6 +50,21 @@ pub fn book_offer(input: &[u8]) -> Result<Vec<u8>, String> {
     }
 }
 
+/// Return an authorization error before any traveller data is read or a
+/// booking request is sent to Duffel.
+fn booking_authorization_error(
+    has_customer: bool,
+    delegated: bool,
+) -> Option<&'static str> {
+    if !has_customer {
+        Some("book-offer: no calling customer; call through an authenticated T3N session")
+    } else if delegated {
+        Some("book-offer: only the authenticated customer can create a booking; delegated agent calls are not allowed")
+    } else {
+        None
+    }
+}
+
 #[cfg(target_arch = "wasm32")]
 use crate::host::{
     interfaces::{http_with_placeholders as hwp, kv_store, logging},
@@ -61,7 +76,15 @@ fn book_offer_wasm(req: BookOfferReq) -> Result<Booking, String> {
     use crate::traveller;
     use serde_json::json;
 
-    let caller = tenant_context::calling_user_did()
+    let caller = tenant_context::calling_user_did();
+
+    if let Some(reason) =
+        booking_authorization_error(caller.is_some(), tenant_context::is_delegated())
+    {
+        return Err(reason.to_string());
+    }
+
+    let caller = caller
         .ok_or("book-offer: no calling customer; call through an authenticated T3N session")?;
     let caller_hex = hex::encode(&caller);
     let tid = hex::encode(tenant_context::tenant_did());
@@ -201,6 +224,22 @@ fn duffel_headers(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn booking_authorization_rejects_missing_customer() {
+        assert!(booking_authorization_error(false, false).is_some());
+    }
+
+    #[test]
+    fn booking_authorization_rejects_delegated_agent() {
+        let error = booking_authorization_error(true, true).unwrap();
+        assert!(error.contains("delegated agent calls are not allowed"));
+    }
+
+    #[test]
+    fn booking_authorization_allows_authenticated_customer() {
+        assert_eq!(booking_authorization_error(true, false), None);
+    }
 
     #[test]
     fn book_offer_non_wasm_returns_err() {
